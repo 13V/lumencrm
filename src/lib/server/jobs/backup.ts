@@ -3,6 +3,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { localClock, type JobContext } from './shared';
 
 const MAGIC = Buffer.from('LUMENB1\n');
+const BACKUP_PAGE = 1000;
 export function backupKey(value = process.env.BACKUP_ENCRYPTION_KEY): Buffer {
   if (!value || !/^[A-Za-z0-9+/]{43}=$/.test(value)) throw new Error('backup_key_must_be_32_bytes_base64');
   const key = Buffer.from(value, 'base64'); if (key.length !== 32) throw new Error('backup_key_must_be_32_bytes_base64'); return key;
@@ -29,19 +30,25 @@ export async function weeklyBackup(context: JobContext): Promise<number> {
   let rows = 0;
   for (const table of names.data as string[]) {
     if (!/^[a-z][a-z0-9_]+$/.test(table)) throw new Error('invalid_backup_table');
-    for (let offset = 0; offset < 500_000; offset += 100) {
-      const result = await context.db.from(table).select('*').lte('created_at', snapshotAt).order('id').range(offset, offset + 99);
+    // Keyset pages of 1,000 (19 Dec 2026): offset pages of 100 rescanned the table on every page, so the 86,000-row
+    // call_leads export never finished inside the function's time limit, restarted every lease and drained the disk.
+    let lastId: string | null = null;
+    for (let page = 0; page < 500; page += 1) {
+      let query = context.db.from(table).select('*').lte('created_at', snapshotAt).order('id').limit(BACKUP_PAGE);
+      if (lastId !== null) query = query.gt('id', lastId);
+      const result = await query;
       if (result.error) throw new Error('backup_table_read_failed');
-      const data = result.data ?? [];
+      const data = (result.data ?? []) as { id: string }[];
       if (!data.length) break;
-      const path = `${prefix}/${table}/${String(offset / 100).padStart(6, '0')}.jsonl.enc`;
+      lastId = String(data[data.length - 1].id);
+      const path = `${prefix}/${table}/${String(page).padStart(6, '0')}.jsonl.enc`;
       const plain = Buffer.from(data.map((row) => JSON.stringify(row)).join('\n') + '\n', 'utf8');
       const encrypted = encryptBackup(plain, key, path);
       const uploaded = await context.db.storage.from('crm-backups').upload(path, encrypted, { contentType: 'application/octet-stream', upsert: true, cacheControl: '0' });
       if (uploaded.error) throw new Error('backup_upload_failed');
       manifest.chunks.push({ table, path, rows: data.length, sha256: createHash('sha256').update(encrypted).digest('hex') }); rows += data.length;
-      if (data.length < 100) break;
-      if (offset === 499_900) throw new Error('backup_table_limit_reached');
+      if (data.length < BACKUP_PAGE) break;
+      if (page === 499) throw new Error('backup_table_limit_reached');
     }
   }
   const manifestPath = `${prefix}/manifest.json.enc`;
