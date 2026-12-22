@@ -1943,6 +1943,7 @@ export type Database = {
       accept_quote: { Args: { p_token: string; p_name: string; p_terms_accepted: boolean; p_ip?: string | null; p_user_agent?: string | null }; Returns: Json };
       anonymise_contact: { Args: { p_contact_id: string }; Returns: undefined };
       backup_table_names: { Args: Record<PropertyKey, never>; Returns: string[] };
+      backup_table_plan: { Args: Record<PropertyKey, never>; Returns: Json };
       calendar_feed: { Args: { p_hash: string }; Returns: Json };
       cancel_file_upload: { Args: { p_file_id: string }; Returns: undefined };
       capi_candidates: { Args: { p_limit?: number | null }; Returns: Json[] };

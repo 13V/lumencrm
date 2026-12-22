@@ -352,6 +352,19 @@ await check('job lease prevents duplicates and completed work stays complete',as
   await db.query("select public.finish_job('test-job','done')");
   assert.equal(await value("select public.claim_job('test-job','fixture')"),false);
 });
+await check('the backup plan covers every table and says how to page through it',async()=>{
+  await db.exec('reset role; create table public.zz_no_key(note text); create table public.zz_phone(p9 text primary key); create table public.zz_two(b int,a int,primary key(a,b)); create table public.zz_copy(id int,created_at timestamptz);');
+  await service();
+  const plan=await value('select public.backup_table_plan()'),by=Object.fromEntries(plan.map(t=>[t.table,t]));
+  assert.equal(plan.length,(await value("select count(*)::int from pg_tables where schemaname='public'")));
+  assert.deepEqual(by.contacts,{table:'contacts',key:'id',sort:['id'],created:true});
+  assert.deepEqual(by.zz_no_key,{table:'zz_no_key',key:null,sort:[],created:false});
+  assert.deepEqual(by.zz_phone,{table:'zz_phone',key:'p9',sort:['p9'],created:false});
+  assert.deepEqual(by.zz_two,{table:'zz_two',key:null,sort:['a','b'],created:false});
+  assert.deepEqual(by.zz_copy,{table:'zz_copy',key:null,sort:['id'],created:false});
+  await db.exec('reset role; drop table public.zz_no_key,public.zz_phone,public.zz_two,public.zz_copy;');
+  await service();
+});
 await check('automation tasks without deals are idempotent',async()=>{
   const input=JSON.stringify({title:'Review overdue invoice',rule_key:'invoice_overdue:fixture'});
   assert.equal(await value('select public.ensure_task($1::jsonb)',[input]),await value('select public.ensure_task($1::jsonb)',[input]));

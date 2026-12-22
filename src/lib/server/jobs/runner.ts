@@ -1,7 +1,7 @@
 import 'server-only';
 import { adminClient } from '@/lib/supabase/admin';
 import { adsReady, capiReady, deliverCapi, importAdSpend, queueCapi } from './meta';
-import { backupWeek, expireOldBackups, weeklyBackup } from './backup';
+import { backupGaveUp, backupWeek, expireOldBackups, weeklyBackup } from './backup';
 import { draftOverdueReminders, draftSubscriptionInvoices, entityAutomations, expireQuotes, reviewOpenLeads } from './automations';
 import { deliverNotifications, queueReminders } from './notifications';
 import { applyRetention, removeQueuedFiles } from './privacy';
@@ -31,7 +31,10 @@ export async function runJobs(now = new Date()) {
   result.retention = await runClaimed(context, `retention:${clock.day}`, 'retention', () => applyRetention(context));
   result.file_removal = await runClaimed(context, `file_removal:${bucket}`, 'file_removal', () => removeQueuedFiles(context));
   if (dailyDue(now, '03:00')) {
-    result.backup = process.env.BACKUP_ENCRYPTION_KEY ? await runClaimed(context, `weekly_backup:${backupWeek(clock.day)}`, 'weekly_backup', () => weeklyBackup(context), null, 600) : { status: 'not_configured', count: 0 };
+    const backup = `weekly_backup:${backupWeek(clock.day)}`;
+    if (!process.env.BACKUP_ENCRYPTION_KEY) result.backup = { status: 'not_configured', count: 0 };
+    else if (await backupGaveUp(context, backup)) result.backup = { status: 'gave_up', count: 0 };
+    else result.backup = await runClaimed(context, backup, 'weekly_backup', () => weeklyBackup(context), null, 600);
     result.backup_retention = await runClaimed(context, `backup_retention:${clock.day}`, 'backup_retention', () => expireOldBackups(context));
   }
   return { ok: !Object.values(result).some((job) => job.status === 'failed'), as_of: now.toISOString(), jobs: result };

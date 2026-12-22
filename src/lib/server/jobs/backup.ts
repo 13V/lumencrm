@@ -4,6 +4,23 @@ import { localClock, type JobContext } from './shared';
 
 const MAGIC = Buffer.from('LUMENB1\n');
 const BACKUP_PAGE = 1000;
+export const BACKUP_ATTEMPTS = 3;
+interface TablePlan { table: string; key: string | null; sort: string[]; created: boolean }
+const NAME = /^[a-z][a-z0-9_]*$/;
+function readPlan(value: unknown): TablePlan[] {
+  if (!Array.isArray(value) || !value.length) throw new Error('backup_schema_failed');
+  for (const item of value as TablePlan[]) {
+    if (!NAME.test(item.table) || (item.key !== null && !NAME.test(item.key)) || !Array.isArray(item.sort) || !item.sort.every((column) => NAME.test(column))) throw new Error('invalid_backup_table');
+  }
+  return value as TablePlan[];
+}
+// A backup that keeps failing re-reads the whole database every five minutes, which has twice worn the database down
+// (Dec 2026). After three tries it stops until next week; set the job's attempts back to 0 to try again.
+export async function backupGaveUp(context: JobContext, key: string): Promise<boolean> {
+  const job = await context.db.from('job_runs').select('status,attempts').eq('key', key).maybeSingle();
+  if (job.error) throw new Error('backup_status_failed');
+  return !!job.data && job.data.status !== 'done' && job.data.attempts >= BACKUP_ATTEMPTS;
+}
 export function backupKey(value = process.env.BACKUP_ENCRYPTION_KEY): Buffer {
   if (!value || !/^[A-Za-z0-9+/]{43}=$/.test(value)) throw new Error('backup_key_must_be_32_bytes_base64');
   const key = Buffer.from(value, 'base64'); if (key.length !== 32) throw new Error('backup_key_must_be_32_bytes_base64'); return key;
@@ -24,23 +41,25 @@ export function backupWeek(day: string): string {
 }
 export async function weeklyBackup(context: JobContext): Promise<number> {
   const key = backupKey(), prefix = `weekly/${backupWeek(localClock(context.now).day)}`, snapshotAt = context.now.toISOString();
-  const names = await context.db.rpc('backup_table_names');
-  if (names.error || !Array.isArray(names.data)) throw new Error('backup_schema_failed');
+  const plan = await context.db.rpc('backup_table_plan');
+  if (plan.error) throw new Error('backup_schema_failed');
   const manifest: { format: string; created_at: string; consistency: string; chunks: { table: string; path: string; rows: number; sha256: string }[] } = { format: 'lumen-encrypted-logical-v1', created_at: snapshotAt, consistency: 'Logical paginated export; use Supabase daily backups for a transaction-consistent database restore.', chunks: [] };
   let rows = 0;
-  for (const table of names.data as string[]) {
-    if (!/^[a-z][a-z0-9_]+$/.test(table)) throw new Error('invalid_backup_table');
+  for (const { table, key: cursor, sort, created } of readPlan(plan.data)) {
     // Keyset pages of 1,000 (19 Dec 2026): offset pages of 100 rescanned the table on every page, so the 86,000-row
     // call_leads export never finished inside the function's time limit, restarted every lease and drained the disk.
-    let lastId: string | null = null;
+    // Tables without a single-column primary key (small one-off copies) have nothing safe to page by, so use offsets.
+    let last: string | number | null = null;
     for (let page = 0; page < 500; page += 1) {
-      let query = context.db.from(table).select('*').lte('created_at', snapshotAt).order('id').limit(BACKUP_PAGE);
-      if (lastId !== null) query = query.gt('id', lastId);
-      const result = await query;
+      let query = context.db.from(table).select('*');
+      if (created) query = query.lte('created_at', snapshotAt);
+      if (cursor && last !== null) query = query.gt(cursor, last);
+      for (const column of cursor ? [cursor] : sort) query = query.order(column);
+      const result = await (cursor ? query.limit(BACKUP_PAGE) : query.range(page * BACKUP_PAGE, (page + 1) * BACKUP_PAGE - 1));
       if (result.error) throw new Error('backup_table_read_failed');
-      const data = (result.data ?? []) as { id: string }[];
+      const data = (result.data ?? []) as Record<string, unknown>[];
       if (!data.length) break;
-      lastId = String(data[data.length - 1].id);
+      if (cursor) last = data[data.length - 1][cursor] as string | number;
       const path = `${prefix}/${table}/${String(page).padStart(6, '0')}.jsonl.enc`;
       const plain = Buffer.from(data.map((row) => JSON.stringify(row)).join('\n') + '\n', 'utf8');
       const encrypted = encryptBackup(plain, key, path);
